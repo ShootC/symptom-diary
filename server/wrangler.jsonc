@@ -1,0 +1,22 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  // Symptom Diary after-meal reminders. Kept separate from every other Worker in the account.
+  "name": "symptom-diary-reminders",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  "triggers": { "crons": ["* * * * *"] },
+  "d1_databases": [
+    { "binding": "DB", "database_name": "symptom-diary-reminders", "database_id": "REPLACE_WITH_D1_ID" }
+  ],
+  "ratelimits": [
+    { "name": "LIMIT", "namespace_id": "48214", "simple": { "limit": 10, "period": 60 } }
+  ],
+  "vars": {
+    "ALLOWED_ORIGINS": "https://shootc.github.io",
+    "VAPID_SUBJECT": "https://shootc.github.io/symptom-diary/",
+    "VAPID_PUBLIC": "REPLACE_WITH_VAPID_PUBLIC"
+  },
+  "observability": { "enabled": false }
+}

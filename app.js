@@ -25,6 +25,7 @@ function normalize(d) {
   const b = blank();
   d = Object.assign(b, d || {});
   d.settings = Object.assign(blank().settings, d.settings || {});
+  for (const e of Object.values(d.diary || {})) for (const m of e.meals || []) if (!m.id) m.id = uid();
   return d;
 }
 let db;
@@ -301,11 +302,21 @@ const ACTIONS = {
   leftToggle(b) { mealLeft = !mealLeft; b.classList.toggle('on', mealLeft); },
   addMeal() {
     const what = $('#mealW').value.trim(); if (!what) { $('#mealW').focus(); return; }
-    E().meals.push({ t: $('#mealT').value || nowHM(), what, left: mealLeft });
+    const meal = { id: uid(), t: $('#mealT').value || nowHM(), what, left: mealLeft };
+    E().meals.push(meal);
     E().meals.sort((a, b) => (a.t || '').localeCompare(b.t || ''));
     mealLeft = false; E().updated = new Date().toISOString(); save(); render();
+    pushSchedule(mealRems(cur, meal), []); localSchedule();
+    if (push && mealRems(cur, meal).length) toast('Check-in reminders set for 30 min and 1 hr');
   },
-  delMeal(b) { E().meals.splice(+b.dataset.v, 1); E().updated = new Date().toISOString(); save(); render(); },
+  delMeal(b) {
+    const [m] = E().meals.splice(+b.dataset.v, 1);
+    E().updated = new Date().toISOString(); save(); render();
+    if (m && m.id) { pushSchedule([], CI_OFFS.map(o => `m:${m.id}:${o}`)); localSchedule(); }
+  },
+  ci(b) { const f = findMeal(b.dataset.id); if (f) ciSheet(f[0], f[1], +b.dataset.o); },
+  pushOn() { enablePush(); }, pushOff() { disablePush(); },
+  pushTest(b) { testPush(+b.dataset.v || 0); },
   medChip(b) {
     E().meds.push({ t: cur === today() ? nowHM() : '', name: b.dataset.v });
     E().meds.sort((a, b) => (a.t || '').localeCompare(b.t || ''));
@@ -378,7 +389,9 @@ function viewToday() {
   const danger = on.some(k => DANGER.includes(k));
   const recentFoods = [...new Set(Object.values(db.diary).flatMap(d => (d.meals || []).map(m => m.what)))].slice(-80);
   const meds = medList();
-  return banners() + `
+  const due = cur === today() ? dueCheckins() : [];
+  return banners() + (due.length ? `<div class="warnbox" style="border-color:var(--accent)"><b>After-meal check-in due</b>
+    <div class="chips" style="margin-top:8px">${due.map(x => `<button class="btn small" data-act="ci" data-id="${esc(x.m.id)}" data-o="${x.off}">${ciLabel(x.off)} after ${esc(x.m.what)}</button>`).join('')}</div></div>` : '') + `
   <div class="datebar">
     <button class="btn ghost small" data-act="day" data-v="-1" aria-label="Previous day">‹</button>
     <input type="date" id="dateSel" value="${cur}" max="${today()}">
@@ -404,10 +417,13 @@ function viewToday() {
 
   <section class="card">
     <h2>Food & drink</h2>
-    ${(e.meals || []).map((m, i) => `<div class="item"><div class="grow"><div>${esc(m.what)}${m.left ? ' <span class="badge b-mid">leftover</span>' : ''}</div><div class="meta">${esc(m.t)}</div></div><button class="x" data-act="delMeal" data-v="${i}" aria-label="Remove">×</button></div>`).join('') || '<div class="hint">Nothing logged yet.</div>'}
+    ${(e.meals || []).map((m, i) => `<div class="item"><div class="grow"><div>${esc(m.what)}${m.left ? ' <span class="badge b-mid">leftover</span>' : ''}</div><div class="meta">${esc(m.t)}</div>
+      <div class="chips" style="margin-top:6px">${CI_OFFS.map(o => { const c = m['c' + o]; return `<button class="chip mini ${c ? 'on' : ''}" data-act="ci" data-id="${esc(m.id)}" data-o="${o}">${ciLabel(o)} after: ${c ? (c.none ? 'fine' : c.s == null ? '✓' : c.s + '/10') : '–'}</button>`; }).join('')}</div></div>
+      <button class="x" data-act="delMeal" data-v="${i}" aria-label="Remove">×</button></div>`).join('') || '<div class="hint">Nothing logged yet.</div>'}
     <div class="row" style="margin-top:8px"><input type="time" id="mealT" class="shrink" style="width:7.2em" value="${cur === today() ? nowHM() : ''}"><input type="text" id="mealW" list="foods" placeholder="What did you eat / drink?"></div>
     <datalist id="foods">${recentFoods.map(f => `<option value="${esc(f)}">`).join('')}</datalist>
     <div class="row" style="margin-top:8px"><button class="chip shrink" data-act="leftToggle">Leftover / not fresh</button><button class="btn" data-act="addMeal">Add</button></div>
+    ${!push ? `<div class="hint" style="margin-top:10px">Want a phone reminder 30 min and 1 hr after eating? <a href="#" onclick="go('data');return false">Turn on meal reminders</a>.</div>` : ''}
   </section>
 
   <section class="card">
@@ -440,6 +456,166 @@ function viewToday() {
 view.addEventListener('change', e => {
   if (e.target.id === 'dateSel' && e.target.value) { cur = e.target.value > today() ? today() : e.target.value; render(); }
 });
+
+/* ---------- after-meal check-ins ---------- */
+const SERVER = 'https://symptom-diary-reminders.hyperpyre-portal.workers.dev';
+const PUSH_KEY = 'symptomDiary.push';   // kept out of backups: it belongs to this phone only
+const CI_OFFS = [30, 60];
+const ciLabel = o => o === 30 ? '30 min' : '1 hr';
+let push = null;
+try { push = JSON.parse(localStorage.getItem(PUSH_KEY)); } catch (e) { push = null; }
+function savePush(p) { push = p; if (p) localStorage.setItem(PUSH_KEY, JSON.stringify(p)); else localStorage.removeItem(PUSH_KEY); }
+function mealDue(date, m, off) {
+  if (!m.t || !/^\d{1,2}:\d{2}$/.test(m.t)) return null;
+  const [h, mi] = m.t.split(':').map(Number); const d = parseYMD(date); d.setHours(h, mi + off, 0, 0); return d.getTime();
+}
+function findMeal(id) {
+  for (const [d, e] of Object.entries(db.diary)) { const m = (e.meals || []).find(x => x.id === id); if (m) return [d, m]; }
+  return null;
+}
+function dueCheckins() {
+  const now = Date.now(), out = [];
+  for (const d of [addDays(today(), -1), today()]) for (const m of ((db.diary[d] || {}).meals || [])) for (const off of CI_OFFS) {
+    if (m['c' + off]) continue;
+    const at = mealDue(d, m, off);
+    if (at != null && at <= now && now - at < 4 * 36e5) out.push({ d, m, off, at });
+  }
+  return out.sort((a, b) => a.at - b.at);
+}
+function mealRems(date, m) {
+  return CI_OFFS.filter(o => !m['c' + o]).map(o => ({ r: `m:${m.id}:${o}`, at: mealDue(date, m, o) })).filter(x => x.at && x.at > Date.now() - 6e4);
+}
+// The service worker writes the notification text from these labels, so food names never leave the phone.
+async function writeLabels() {
+  if (!('caches' in window)) return;
+  const labels = {};
+  for (const d of [addDays(today(), -1), today()]) for (const m of ((db.diary[d] || {}).meals || [])) labels[m.id] = m.what;
+  try { const c = await caches.open('sd-meta'); await c.put(new URL('__labels', location.href).href, new Response(JSON.stringify(labels), { headers: { 'Content-Type': 'application/json' } })); } catch (e) { /* ignore */ }
+}
+async function api(path, body) {
+  const ctl = new AbortController(), t = setTimeout(() => ctl.abort(), 15000);
+  try {
+    const r = await fetch(SERVER + path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: ctl.signal });
+    let d = {}; try { d = await r.json(); } catch (e) { /* empty */ }
+    return { s: r.status, d };
+  } finally { clearTimeout(t); }
+}
+async function pushSchedule(add, del) {
+  await writeLabels();
+  if (!push || (!add.length && !del.length)) return;
+  try {
+    const r = await api('/schedule', { id: push.id, token: push.token, add, del });
+    if (r.s === 401) { savePush(null); toast('Meal reminders were reset. Turn them on again in Backup.'); }
+  } catch (e) { /* offline: the in-app check-in still shows when due */ }
+}
+// Without push, remind while the app is still open (best effort).
+let localTimers = [];
+function localSchedule() {
+  localTimers.forEach(clearTimeout); localTimers = [];
+  if (push || !('Notification' in window) || Notification.permission !== 'granted' || !('serviceWorker' in navigator)) return;
+  const now = Date.now();
+  for (const m of ((db.diary[today()] || {}).meals || [])) for (const o of CI_OFFS) {
+    if (m['c' + o]) continue;
+    const at = mealDue(today(), m, o);
+    if (at && at > now && at - now < 3 * 36e5) localTimers.push(setTimeout(async () => {
+      const reg = await navigator.serviceWorker.ready;
+      reg.showNotification('Meal check-in', { body: `${ciLabel(o)} since ${m.what}. How do you feel?`, tag: `m:${m.id}:${o}`, data: { r: `m:${m.id}:${o}` }, icon: 'icons/icon-192.png' });
+    }, at - now));
+  }
+}
+const b64uDec = s => { const t = String(s).replace(/-/g, '+').replace(/_/g, '/'); const b = atob(t + '==='.slice((t.length + 3) % 4)); return Uint8Array.from(b, c => c.charCodeAt(0)); };
+async function enablePush() {
+  if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
+    toast(/iPhone|iPad|iPod/.test(navigator.userAgent) ? 'Add the app to your home screen first, and open it from there' : "This browser can't show reminders");
+    return;
+  }
+  const perm = await Notification.requestPermission();
+  if (perm !== 'granted') { toast(perm === 'denied' ? 'Notifications are blocked for this app in phone settings' : 'Reminders need notifications allowed'); return; }
+  try {
+    const reg = await navigator.serviceWorker.ready;
+    const { key } = await fetch(SERVER + '/key').then(r => r.json());
+    let sub = await reg.pushManager.getSubscription();
+    if (sub) { try { await sub.unsubscribe(); } catch (e) { /* ignore */ } }
+    sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64uDec(key) });
+    const r = await api('/subscribe', { sub: sub.toJSON() });
+    if (r.s !== 200 || !r.d.id) throw new Error(r.d.error || 'sign-up ' + r.s);
+    savePush({ id: r.d.id, token: r.d.token, key });
+    const add = ((db.diary[today()] || {}).meals || []).flatMap(m => mealRems(today(), m));
+    await pushSchedule(add, []);
+    localSchedule();
+    toast('Meal reminders are on');
+  } catch (e) { console.error(e); toast("Couldn't turn on reminders. Check the connection and try again."); }
+  render();
+}
+async function disablePush() {
+  if (push) { try { await api('/unsubscribe', { id: push.id, token: push.token }); } catch (e) { /* offline: the server forgets it after 60 days */ } }
+  try { const reg = await navigator.serviceWorker.ready; const s = await reg.pushManager.getSubscription(); if (s) await s.unsubscribe(); } catch (e) { /* ignore */ }
+  savePush(null); render(); toast('Meal reminders are off');
+}
+async function testPush(min) {
+  if (!push) return;
+  let r = null;
+  try { r = await api('/test', min ? { id: push.id, token: push.token, in: min } : { id: push.id, token: push.token }); } catch (e) { r = null; }
+  if (!r) toast('No connection');
+  else if (r.s === 401) { savePush(null); render(); toast('Reminders were reset. Turn them on again.'); }
+  else toast(r.s === 200 ? (min ? `Test reminder in ${min} min. Lock the phone now.` : 'Test sent') : (r.d.error || 'Test failed'));
+}
+function ciSheet(date, m, off) {
+  const c = m['c' + off] || {};
+  const picked = new Set(c.sym || []);
+  const mdl = document.createElement('div'); mdl.className = 'modal';
+  mdl.innerHTML = `<div class="sheet" role="dialog" aria-label="After-meal check-in">
+    <h2 style="margin-top:0">${ciLabel(off)} after ${esc(m.what)}</h2>
+    <div class="hint">Ate at ${esc(m.t)}${date !== today() ? ' on ' + fmtDate(date) : ''}. How do you feel right now?</div>
+    <label class="f">How bad (0 = fine, 10 = worst)</label>
+    <div class="slider"><input type="range" id="cis" min="0" max="10" step="1" value="${c.s ?? 0}" class="${c.s == null ? 'unset' : ''}"><output id="ciso" class="${c.s == null ? 'unset' : ''}">${c.s ?? '–'}</output></div>
+    <label class="f">Any of these?</label>
+    <div class="chips" id="cisy">${allSyms().map(([k, l]) => `<button type="button" class="chip ${picked.has(k) ? 'on' : ''}" data-k="${esc(k)}">${esc(l)}</button>`).join('')}</div>
+    <label class="f">Note</label><input type="text" id="cin" value="${esc(c.note)}" placeholder="e.g. flushing started at 12:40">
+    <div class="row" style="margin-top:14px"><button class="btn ghost" id="cinone">No reaction</button><button class="btn" id="cisave">Save</button></div>
+    <button class="btn ghost block" id="cicancel">Cancel</button>
+  </div>`;
+  document.body.appendChild(mdl);
+  let touched = c.s != null;
+  const close = () => mdl.remove();
+  mdl.addEventListener('click', e => { if (e.target === mdl) close(); });
+  const rg = $('#cis', mdl), out = $('#ciso', mdl);
+  const mark = () => { touched = true; rg.classList.remove('unset'); out.classList.remove('unset'); out.textContent = rg.value; };
+  rg.addEventListener('input', mark); rg.addEventListener('click', mark);
+  $('#cisy', mdl).addEventListener('click', e => { const b = e.target.closest('.chip'); if (!b) return; b.classList.toggle('on'); picked[b.classList.contains('on') ? 'add' : 'delete'](b.dataset.k); });
+  const store = rec => {
+    m['c' + off] = Object.assign(rec, { at: new Date().toISOString() });
+    if (db.diary[date]) db.diary[date].updated = new Date().toISOString();
+    writeNow(); close(); render(); toast('Check-in saved');
+    pushSchedule([], [`m:${m.id}:${off}`]); localSchedule();
+  };
+  $('#cinone', mdl).onclick = () => store({ s: 0, sym: [], none: true, note: $('#cin', mdl).value.trim() || undefined });
+  $('#cisave', mdl).onclick = () => store({ s: touched ? +rg.value : null, sym: [...picked], note: $('#cin', mdl).value.trim() || undefined });
+  $('#cicancel', mdl).onclick = close;
+}
+function foodCard(days) {
+  const by = {};
+  for (const d of days) for (const m of ((db.diary[d] || {}).meals || [])) {
+    const cs = CI_OFFS.map(o => m['c' + o]).filter(Boolean);
+    if (!cs.length) continue;
+    const k = m.what.trim().toLowerCase();
+    const f = by[k] = by[k] || { name: m.what, n: 0, worst: [], react: 0 };
+    f.n++;
+    const w = Math.max(...cs.map(c => c.s || 0));
+    f.worst.push(w);
+    if (cs.some(c => !c.none && ((c.s || 0) >= 3 || (c.sym || []).length))) f.react++;
+  }
+  const list = Object.values(by).sort((a, b) => avg(b.worst) - avg(a.worst)).slice(0, 12);
+  if (!list.length) return '';
+  return `<section class="card"><h2>Foods and after-meal check-ins</h2>${list.map(f => `<div class="item"><div class="grow">${esc(f.name)}<div class="meta">eaten ${f.n}× · reaction ${f.react}×</div></div><span class="badge ${avg(f.worst) <= 2 ? 'b-lo' : avg(f.worst) <= 5 ? 'b-mid' : 'b-hi'}">${avg(f.worst).toFixed(1)}</span></div>`).join('')}
+    <div class="hint" style="margin-top:6px">Worst score at the 30 min / 1 hr check-ins, averaged. A food that keeps scoring high is worth testing on its own.</div></section>`;
+}
+function openCheckin(r) {
+  const m = /^m:([A-Za-z0-9_-]+):(30|60)$/.exec(r || '');
+  if (!m) return;
+  const f = findMeal(m[1]); if (!f) return;
+  cur = f[0]; go('today'); ciSheet(f[0], f[1], +m[2]);
+}
 
 /* ---------- history ---------- */
 function rangeDays() {
@@ -509,6 +685,7 @@ function viewHistory() {
   <section class="card"><h2>Trend</h2>${chart(days)}
     <div class="small" style="margin-top:8px">${logged.length} of ${days.length} days logged${overall.length ? ` · average overall ${avg(overall).toFixed(1)}` : ''}</div></section>
   ${top.length ? `<section class="card"><h2>Most frequent symptoms</h2><div class="bars">${top.map(([k, c]) => `<div class="bar"><span>${esc(symLabel(k))}</span><div class="track"><div class="fill" style="width:${Math.round(100 * c.n / logged.length)}%"></div></div><span class="small">${c.n}d${c.s.length ? ' · ' + avg(c.s).toFixed(1) : ''}</span></div>`).join('')}</div><div class="hint" style="margin-top:6px">Days present · average severity</div></section>` : ''}
+  ${foodCard(logged)}
   ${pats ? `<section class="card"><h2>Patterns (overall score)</h2>${pats}<div class="hint" style="margin-top:6px">Clues, not proof. Compare after a few weeks of data.</div></section>` : ''}
   <section class="card list"><h2>Days</h2>${logged.slice().reverse().map(d => { const e = db.diary[d]; const s = Object.keys(e.sym || {}).map(symLabel).join(', ');
       return `<div class="day" data-act="open" data-v="${d}"><div><div>${fmtDate(d)}</div><div class="small">${esc(s || 'no symptoms logged')}</div></div><span class="badge ${cls(num(e.overall))}">${num(e.overall) ?? '–'}</span></div>`; }).join('')}</section>`;
@@ -658,6 +835,15 @@ function viewData() {
     <button class="btn ghost block" data-act="importReplace">Replace everything with a backup</button>
     <input type="file" id="fileIn" accept=".json,application/json" class="hidden">
   </section>
+  <section class="card"><h2>After-meal reminders</h2>
+    <div class="hint">A notification 30 minutes and 1 hour after each meal you log for today, so delayed reactions get written down. ${push ? '<b>On for this phone.</b>' : 'Off.'}</div>
+    ${push ? `<div class="row"><button class="btn ghost" data-act="pushTest" data-v="0">Send a test now</button><button class="btn ghost" data-act="pushTest" data-v="2">Test in 2 min</button></div>
+      <div class="hint">For the 2-minute test, lock the phone and wait: that's how the real reminders arrive.</div>
+      <button class="btn danger block" data-act="pushOff">Turn reminders off</button>`
+    : `<button class="btn block" data-act="pushOn">Turn on meal reminders</button>
+      <div class="hint">${/iPhone|iPad|iPod/.test(navigator.userAgent) ? 'On iPhone this only works from the home screen app (iOS 16.4 or newer). ' : ''}When asked, allow notifications.</div>`}
+    <div class="hint">How it stays private: a tiny reminder service only gets a random code and the time to buzz. It never sees what you ate or how you feel; the phone fills in the words when the reminder arrives.</div>
+  </section>
   <section class="card"><h2>Storage protection</h2>
     <div class="hint">${persistState === 'yes' ? 'The browser has agreed to keep this data even when storage runs low.' : persistState === 'no' ? 'The browser has not promised to keep this data. Installing to the home screen and regular backups are the protection.' : 'Ask the browser to keep this data even when storage runs low.'}</div>
     ${persistState !== 'yes' ? '<button class="btn ghost block" data-act="persist">Ask to protect storage</button>' : ''}
@@ -694,12 +880,13 @@ function exportCSV() {
   const dates = Object.keys(db.diary).sort();
   const symKeys = allSyms().map(s => s[0]).filter(k => dates.some(d => k in (db.diary[d].sym || {})));
   const head = ['date', 'overall_0_10', ...symKeys.map(k => symLabel(k)), 'flare_time', 'sleep_hours', 'sleep_quality', 'woke_1_3am', 'stress_0_10',
-    'exercise', 'exercise_min', 'exercise_symptoms', 'bristol', 'cycle_day', 'period_started', 'meals', 'leftovers', 'meds_supplements', 'suspected_trigger', 'notes'];
+    'exercise', 'exercise_min', 'exercise_symptoms', 'bristol', 'cycle_day', 'period_started', 'meals', 'leftovers', 'meal_checkins', 'meds_supplements', 'suspected_trigger', 'notes'];
   const rows = dates.map(d => { const e = db.diary[d];
     return [d, e.overall, ...symKeys.map(k => k in (e.sym || {}) ? (e.sym[k] == null ? 'yes' : e.sym[k]) : ''), e.flareTime, e.sleep, e.sleepQ, e.woke13, e.stress,
       e.exType, e.exMin, e.exReact, e.bristol, e.cycle || cycleDay(d) || '', db.settings.periodStarts.includes(d) ? 'yes' : '',
       (e.meals || []).map(m => `${m.t ? m.t + ' ' : ''}${m.what}${m.left ? ' (leftover)' : ''}`).join('; '),
       (e.meals || []).some(m => m.left) ? 'yes' : '',
+      (e.meals || []).filter(m => m.c30 || m.c60).map(m => `${m.what}: ` + CI_OFFS.filter(o => m['c' + o]).map(o => { const c = m['c' + o]; return `${ciLabel(o)} ${c.none ? 'fine' : (c.s ?? '?') + '/10'}${c.sym && c.sym.length ? ' (' + c.sym.map(symLabel).join(', ') + ')' : ''}${c.note ? ' "' + c.note + '"' : ''}`; }).join(', ')).join('; '),
       (e.meds || []).map(m => `${m.t ? m.t + ' ' : ''}${m.name}${m.dose ? ' ' + m.dose : ''}`).join('; '), e.trigger, e.notes]; });
   shareOrDownload(`symptom-diary-${stamp()}.csv`, csv([head, ...rows]), 'text/csv');
 }
@@ -788,8 +975,17 @@ function mergeIn(o) {
 
 /* ---------- boot ---------- */
 window.go = go;
+if ('serviceWorker' in navigator) navigator.serviceWorker.addEventListener('message', e => { if (e.data && e.data.type === 'sd-open') openCheckin(e.data.r); });
+const ciParam = new URLSearchParams(location.search).get('ci');
+if (ciParam) history.replaceState(null, '', location.pathname);
 render();
 askPersist(false);
+writeLabels(); localSchedule();
+if (ciParam) setTimeout(() => openCheckin(ciParam), 50);
+let lastDue = dueCheckins().length;
+const busyNow = () => document.querySelector('.modal') || /^(INPUT|TEXTAREA|SELECT)$/.test((document.activeElement || {}).tagName || '');
+setInterval(() => { const n = dueCheckins().length; if (n !== lastDue) { lastDue = n; if (tab === 'today' && cur === today() && !busyNow()) render(); } }, 30000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden && tab === 'today' && !busyNow()) { render(); localSchedule(); } });
 if ('serviceWorker' in navigator) addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
 // roll "today" over if the app stays open past midnight
 let lastDay = today();
