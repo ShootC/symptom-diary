@@ -558,7 +558,12 @@ async function testPush(min) {
   try { r = await api('/test', min ? { id: push.id, token: push.token, in: min } : { id: push.id, token: push.token }); } catch (e) { r = null; }
   if (!r) toast('No connection');
   else if (r.s === 401) { savePush(null); render(); toast('Reminders were reset. Turn them on again.'); }
-  else toast(r.s === 200 ? (min ? `Test reminder in ${min} min. Lock the phone now.` : 'Test sent') : (r.d.error || 'Test failed'));
+  else if (r.s !== 200) toast(r.d.error || 'Test failed');
+  else if (min) toast(`Test reminder in ${min} min. Lock the phone now.`);
+  else if (r.d.ok) toast('Test sent');
+  // The push service turned it down. 404 or 410 means this phone's push address has expired; the server has already forgotten it.
+  else if (r.d.status === 404 || r.d.status === 410) { savePush(null); render(); toast("This phone's reminder sign-up expired. Turn reminders on again."); }
+  else toast(r.d.status ? `Test failed: the push service answered ${r.d.status}` : "Test failed: the push service didn't answer");
 }
 function ciSheet(date, m, off) {
   const c = m['c' + off] || {};
