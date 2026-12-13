@@ -8,15 +8,15 @@
   "preview_urls": false,
   "triggers": { "crons": ["* * * * *"] },
   "d1_databases": [
-    { "binding": "DB", "database_name": "symptom-diary-reminders", "database_id": "REPLACE_WITH_D1_ID" }
+    { "binding": "DB", "database_name": "symptom-diary-reminders", "database_id": "42c148ca-b9d9-46f3-91e1-0141d66a70ba" }
   ],
   "ratelimits": [
-    { "name": "LIMIT", "namespace_id": "48214", "simple": { "limit": 10, "period": 60 } }
+    { "name": "LIMIT", "namespace_id": "48215", "simple": { "limit": 10, "period": 60 } }
   ],
   "vars": {
     "ALLOWED_ORIGINS": "https://shootc.github.io",
     "VAPID_SUBJECT": "https://shootc.github.io/symptom-diary/",
-    "VAPID_PUBLIC": "REPLACE_WITH_VAPID_PUBLIC"
+    "VAPID_PUBLIC": "BM2VQmaRDoYUNPCNh8KII0u868JJaxas7RpMcaHRGvN3WwRvuw06Use23r1vHb4nS5B0uOBuSyIOYc4mAPmxCGI"
   },
   "observability": { "enabled": false }
 }
